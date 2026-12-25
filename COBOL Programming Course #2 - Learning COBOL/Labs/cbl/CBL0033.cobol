@@ -92,7 +92,7 @@
                PERFORM 4000-READ-RECORD THRU 5000-WRITE-RECORD
            END-PERFORM.
        2300-READ-NEXT-RECORDS-END.
-      *Loop printing the remaining 34 records by varying the
+      *Loop printing the remaining 33 records by varying the
       *variable COUNTER after each iteration.
       *The sentence PERFORM VARYING is continued on the next
       *line by starting on the B Area (column 12)
