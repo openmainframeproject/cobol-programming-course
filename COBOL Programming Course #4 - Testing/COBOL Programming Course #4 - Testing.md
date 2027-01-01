@@ -381,13 +381,22 @@ Let's add another secret for our password:
 3. Enter your mainframe password as the value.
 4. Click 'Add secret'.
 
+Let's also add two more secrets for our mainframe connection details so Zowe CLI and SSH know which server to connect to:
+
+1. Click ‘New repository secret’ again.
+2. Name this one `ZOWE_HOST` and enter your mainframe host IP address or hostname as the value.
+3. Click ‘Add secret’.
+4. Click ‘New repository secret’ one last time.
+5. Name this one `ZOWE_PORT` and enter your mainframe z/OSMF port number as the value.
+6. Click ‘Add secret’.
+
 Great! Now we have our mainframe credentials stored securely as GitHub Secrets.
 
 In our GitHub Actions workflow, we'll be able to access these secrets using special syntax, like this:
-```bash
-${{ secrets.ZOWE_USERNAME }} ${{ secrets.ZOWE_PASSWORD }}
+
+```yaml
+ ${{ secrets.ZOWE_USERNAME }} ${{ secrets.ZOWE_PASSWORD }} ${{ secrets.ZOWE_HOST }} ${{ secrets.ZOWE_PORT }}
 ```
-This allows our workflow to use the credentials without ever exposing them in our code.
 
 Remember, never share your secrets or commit them to your repository. GitHub Secrets are designed to keep this information secure, so always use them for sensitive data.
 
@@ -419,25 +428,40 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-    - uses: actions/checkout@v3
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-    - name: Set up Java
-      uses: actions/setup-java@v2
-      with:
-        java-version: '11'
-        distribution: 'adopt'
-        
-    - name: Install Zowe CLI
-      run: npm install -g @zowe/cli@latest
-      
-    - name: Run COBOL Check
-      env:
-        ZOWE_USERNAME: ${{ secrets.ZOWE_USERNAME }}
-        ZOWE_PASSWORD: ${{ secrets.ZOWE_PASSWORD }}
-      run: |
-        # Here we'll add our commands to run cobolcheck
-        echo "Running COBOL Check"
-        # Add actual cobolcheck commands here
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Install Zowe CLI
+        run: npm install -g @zowe/cli@latest
+
+      - name: Setup Mainframe Environment and Upload COBOL Check
+        env:
+          ZOWE_OPT_HOST: ${{ secrets.ZOWE_HOST }}
+          ZOWE_OPT_PORT: ${{ secrets.ZOWE_PORT }}
+          ZOWE_OPT_USER: ${{ secrets.ZOWE_USERNAME }}
+          ZOWE_OPT_PASSWORD: ${{ secrets.ZOWE_PASSWORD }}
+          ZOWE_OPT_REJECT_UNAUTHORIZED: false
+          ZOWE_USERNAME: ${{ secrets.ZOWE_USERNAME }}
+          ZOWE_PASSWORD: ${{ secrets.ZOWE_PASSWORD }}
+        run: |
+          chmod +x .github/scripts/zowe_operations.sh
+          .github/scripts/zowe_operations.sh
+
+      - name: Run COBOL Check on Mainframe
+        env:
+          ZOWE_USERNAME: ${{ secrets.ZOWE_USERNAME }}
+          ZOWE_PASSWORD: ${{ secrets.ZOWE_PASSWORD }}
+          ZOWE_HOST: ${{ secrets.ZOWE_HOST }}
+        run: |
+          sudo apt-get update && sudo apt-get install -y sshpass
+          sshpass -p "$ZOWE_PASSWORD" ssh -o StrictHostKeyChecking=no "$ZOWE_USERNAME@$ZOWE_HOST" \
+            "ZOWE_USERNAME=$ZOWE_USERNAME bash -s" < .github/scripts/mainframe_operations.sh
 ```
 
 Let's break this down:
@@ -573,8 +597,8 @@ By automating these steps, we ensure that every time our GitHub Actions workflow
       echo "Directory already exists."
     fi
 
-    # Upload files
-    zowe zos-files upload dir-to-uss "./cobol-check" "/z/$LOWERCASE_USERNAME/cobolcheck" --recursive --binary-files "cobol-check-0.2.16.jar"
+    # Upload files (adjust folder name to "./cobolcheck" if you renamed the directory without a hyphen)
+    zowe zos-files upload dir-to-uss "./cobol-check" "/z/$LOWERCASE_USERNAME/cobolcheck" --recursive --binary-files "bin/cobol-check-0.2.19.jar"
 
     # Verify upload
     echo "Verifying upload:"
@@ -600,11 +624,11 @@ Great! Now our Zowe operations script is in the repository, neatly organized in 
     ```yaml
     - name: Setup Mainframe Environment and Upload COBOL Check
       env:
-        ZOWE_OPT_HOST: 204.90.115.200
-        ZOWE_OPT_PORT: 10443
+        ZOWE_OPT_HOST: ${{ secrets.ZOWE_HOST }}
+        ZOWE_OPT_PORT: ${{ secrets.ZOWE_PORT }}
         ZOWE_OPT_USER: ${{ secrets.ZOWE_USERNAME }}
         ZOWE_OPT_PASSWORD: ${{ secrets.ZOWE_PASSWORD }}
-        ZOWE_OPT_REJECT_UNAUTHORIZED: false 
+        ZOWE_OPT_REJECT_UNAUTHORIZED: false
         ZOWE_USERNAME: ${{ secrets.ZOWE_USERNAME }}
         ZOWE_PASSWORD: ${{ secrets.ZOWE_PASSWORD }}
       run: |
@@ -642,43 +666,36 @@ Let's create this script directly on GitHub:
     # Check Java availability
     java -version
 
-    # Set ZOWE_USERNAME
-    ZOWE_USERNAME="Z99998"  # Replace with your actual username
+    # Use the username passed from the GitHub Actions workflow
+    LOWERCASE_USERNAME=$(echo "$ZOWE_USERNAME" | tr '[:upper:]' '[:lower:]')
 
-    # Change to the cobolcheck directory
-    cd cobolcheck
+    # Change to the cobolcheck directory on USS
+    cd "/z/$LOWERCASE_USERNAME/cobolcheck" || exit 1
     echo "Changed to $(pwd)"
     ls -al
-
-    # Make cobolcheck executable
-    chmod +x cobolcheck
-    echo "Made cobolcheck executable"
-
-    # Make script in scripts directory executable
-    cd scripts
-    chmod +x linux_gnucobol_run_tests
-    echo "Made linux_gnucobol_run_tests executable"
-    cd ..
 
     # Function to run cobolcheck and copy files
     run_cobolcheck() {
       program=$1
       echo "Running cobolcheck for $program"
 
-      # Run cobolcheck, but don't exit if it fails
-      ./cobolcheck -p $program
+      # Remove any previous output file to avoid copying stale results
+      rm -f testruns/CC##99.CBL
+
+      # Run cobolcheck via Java JAR, without exiting if test execution fails on z/OS
+      java -jar bin/cobol-check-0.2.19.jar -p "$program"
       echo "Cobolcheck execution completed for $program (exceptions may have occurred)"
 
-      # Note: The "CC##99.CBL" file name below is NOT a placeholder
+      # Note: The "testruns/CC##99.CBL" file name below is NOT a placeholder
       # Keep it as is in the code
 
-      # Check if CC##99.CBL was created, regardless of cobolcheck exit status
-      if [ -f "CC##99.CBL" ]; then
+      # Check if testruns/CC##99.CBL was created, regardless of cobolcheck exit status
+      if [ -f "testruns/CC##99.CBL" ]; then
         # Copy to the MVS dataset
-        if cp CC##99.CBL "//'${ZOWE_USERNAME}.CBL($program)'"; then
-          echo "Copied CC##99.CBL to ${ZOWE_USERNAME}.CBL($program)"
+        if cp testruns/CC##99.CBL "//'${ZOWE_USERNAME}.CBL($program)'"; then
+          echo "Copied testruns/CC##99.CBL to ${ZOWE_USERNAME}.CBL($program)"
         else
-          echo "Failed to copy CC##99.CBL to ${ZOWE_USERNAME}.CBL($program)"
+          echo "Failed to copy testruns/CC##99.CBL to ${ZOWE_USERNAME}.CBL($program)"
         fi
       else
         echo "CC##99.CBL not found for $program"
@@ -686,10 +703,10 @@ Let's create this script directly on GitHub:
 
       # Copy the JCL file if it exists
       if [ -f "${program}.JCL" ]; then
-        if cp ${program}.JCL "//'${ZOWE_USERNAME}.JCL($program)'"; then
+        if cp "${program}.JCL" "//'${ZOWE_USERNAME}.JCL($program)'"; then
           echo "Copied ${program}.JCL to ${ZOWE_USERNAME}.JCL($program)"
           # Submit job to run testing version of the program
-          submit ${program}.JCL
+          submit "${program}.JCL"
           echo "Submitted job ${program}.JCL"
         else
           echo "Failed to copy ${program}.JCL to ${ZOWE_USERNAME}.JCL($program)"
@@ -701,7 +718,7 @@ Let's create this script directly on GitHub:
 
     # Run for each program
     for program in NUMBERS EMPPAY DEPTPAY; do
-      run_cobolcheck $program
+      run_cobolcheck "$program"
     done
 
     echo "Mainframe operations completed"
@@ -723,8 +740,12 @@ Add this new step after the 'Setup Mainframe Environment and Upload COBOL Check'
   env:
     ZOWE_USERNAME: ${{ secrets.ZOWE_USERNAME }}
     ZOWE_PASSWORD: ${{ secrets.ZOWE_PASSWORD }}
+    ZOWE_HOST: ${{ secrets.ZOWE_HOST }}
   run: |
-    sshpass -p "$ZOWE_PASSWORD" ssh -o StrictHostKeyChecking=no $ZOWE_USERNAME@204.90.115.200 'sh -s' < .github/scripts/mainframe_operations.sh
+    sudo apt-get update && sudo apt-get install -y sshpass
+    sshpass -p "$ZOWE_PASSWORD" ssh -o StrictHostKeyChecking=no "$ZOWE_USERNAME@$ZOWE_HOST" \
+        "ZOWE_USERNAME=$ZOWE_USERNAME bash -s" < .github/scripts/mainframe_operations.sh
+
 ```
 
 Note that this new step will execute our mainframe operations script directly on the mainframe itself, by way of establishing a secure shell (ssh) connection and feeding our bash script into it, thus running COBOL Check for each specified program using the file structure previously uploaded to your user directory in the zOS Unix System Services (i.e. "/z/z99999/cobolcheck/").
